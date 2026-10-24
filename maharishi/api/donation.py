@@ -95,6 +95,28 @@ def is_donation_staff():
     return _is_staff()
 
 
+def _attribute_to_user(doctype, name, user):
+    """Show the staff member who accepted a donation as its creator.
+
+    Documents are created while the session is switched to Administrator (needed so
+    that anonymous donors can donate), so Frappe stamps them owner = Administrator.
+    When a logged-in staff member accepts the donation, put THEIR name there instead.
+
+    Only `owner` and `modified_by` are changed: no validation runs, nothing is
+    re-saved and the modified timestamp is left alone. Guest donors (no user) and
+    Administrator itself are left as they are. A failure here must never break a
+    donation, so errors are logged and swallowed.
+    """
+    if not user or user in ("Administrator", "Guest"):
+        return
+    try:
+        frappe.db.set_value(
+            doctype, name, {"owner": user, "modified_by": user}, update_modified=False
+        )
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Donation: could not set creator on {0} {1}".format(doctype, name))
+
+
 # =========================================================================
 # PAYMENT MODES
 #   mop        : Mode of Payment master name (auto-created if missing)
@@ -164,11 +186,14 @@ def create_donation(donor_name, mobile, email, trust, amount, pan=None,
     is_staff = _is_staff()
     if (in_kind_details or "").strip() and not is_staff:
         _staff_required()
+    # The real user, read BEFORE the switch to Administrator. Only staff are
+    # recorded as the creator; anonymous donors stay "Administrator".
+    actor = frappe.session.user if is_staff else None
     return _run_as_admin(
         _create_donation, donor_name, mobile, email, trust, amount,
         pan, aadhaar, purpose, purpose_label,
         address_line1, address_line2, city, state, pincode,
-        in_kind_details, is_staff,
+        in_kind_details, is_staff, actor,
     )
 
 
@@ -290,7 +315,7 @@ def _get_or_create_address(customer, donor_name, address_line1, address_line2,
 def _create_donation(donor_name, mobile, email, trust, amount, pan,
                       aadhaar, purpose, purpose_label,
                       address_line1, address_line2, city, state, pincode,
-                      in_kind_details=None, is_staff=False):
+                      in_kind_details=None, is_staff=False, actor=None):
     in_kind_details = (in_kind_details or "").strip()
     if in_kind_details and not is_staff:
         frappe.throw(_("Not permitted"), frappe.PermissionError)
@@ -409,6 +434,7 @@ def _create_donation(donor_name, mobile, email, trust, amount, pan,
     })
     si.insert(ignore_permissions=True)
     si.submit()
+    _attribute_to_user("Sales Invoice", si.name, actor)
 
     return {"sales_invoice": si.name}
 
@@ -434,11 +460,65 @@ def _get_donation_receipt_pdf(sales_invoice, mobile):
         frappe.throw(_("Not permitted"), frappe.PermissionError)
 
     print_format_name = frappe.db.get_value("Company", si.company, "custom_print_format") or "Standard"
-    pdf = frappe.get_print("Sales Invoice", si.name, print_format=print_format_name, as_pdf=True)
+    pdf = _drop_blank_pages(frappe.get_print("Sales Invoice", si.name, print_format=print_format_name, as_pdf=True))
 
     frappe.local.response.filename = si.name + ".pdf"
     frappe.local.response.filecontent = pdf
     frappe.local.response.type = "pdf"
+
+
+# =========================================================================
+# RECEIPT PDF CLEAN-UP
+# The server renders the print format with its own fonts (Noto / DejaVu) and
+# 15mm page margins, which can make a "one page" receipt a few mm taller than the
+# page. The overflow lands on an extra page that has NO text (only a strip of the
+# background colour, or nothing). Those pages are dropped here so the donor never
+# receives blank pages. Pages that carry any text or image are never touched.
+# =========================================================================
+def _page_has_content(page):
+    """True if the page shows any text or image. Deliberately generous: a page is
+    only called empty when it has no extractable text, no image AND no text-drawing
+    operator in its content stream (the last check does not depend on how well
+    pypdf can decode the Devanagari font, which it often cannot)."""
+    if (page.extract_text() or "").strip():
+        return True
+    try:
+        if len(page.images):
+            return True
+    except Exception:
+        pass
+    try:
+        stream = page.get_contents()
+        data = stream.get_data() if stream is not None else b""
+        if b" Tj" in data or b"TJ" in data or b"\nTj" in data:
+            return True
+    except Exception:
+        return True      # cannot tell -> keep the page (never drop on doubt)
+    return False
+
+
+def _drop_blank_pages(pdf_bytes):
+    try:
+        from io import BytesIO
+
+        from pypdf import PdfReader, PdfWriter
+
+        reader = PdfReader(BytesIO(pdf_bytes))
+        keep = [page for page in reader.pages if _page_has_content(page)]
+
+        # nothing to drop, or everything looks empty (never return an empty PDF)
+        if not keep or len(keep) == len(reader.pages):
+            return pdf_bytes
+
+        writer = PdfWriter()
+        for page in keep:
+            writer.add_page(page)
+        out = BytesIO()
+        writer.write(out)
+        return out.getvalue()
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Donation receipt: blank-page clean-up failed")
+        return pdf_bytes
 
 
 # =========================================================================
@@ -465,9 +545,13 @@ def make_payment_1(sales_invoice, payment_mode=None, cheque_no=None,
     elif not _is_staff():
         _staff_required()
 
+    # The real user (read before the switch to Administrator). Counter payments are
+    # staff-only, so this is the staff member who recorded the payment; the demo
+    # "Online" path has no staff user and stays Administrator.
+    actor = frappe.session.user if _is_staff() else None
     return _run_as_admin(
         _make_payment_1, sales_invoice, payment_mode, cheque_no, cheque_date,
-        bank_name, in_kind_details,
+        bank_name, in_kind_details, actor,
     )
 
 
@@ -496,7 +580,7 @@ def _resolve_paid_to(cfg, company):
 
 
 def _make_payment_1(sales_invoice_name, payment_mode, cheque_no, cheque_date,
-                    bank_name, in_kind_details):
+                    bank_name, in_kind_details, actor=None):
     cfg = PAYMENT_MODES[payment_mode]
     reference_no = (cheque_no or "").strip()
     bank_name = (bank_name or "").strip()
@@ -581,6 +665,7 @@ def _make_payment_1(sales_invoice_name, payment_mode, cheque_no, cheque_date,
     pe = frappe.get_doc(pe_dict)
     pe.insert(ignore_permissions=True)
     pe.submit()
+    _attribute_to_user("Payment Entry", pe.name, actor)
 
     email_sent, pdf_attached = _send_receipt_email(si, pe, payment_mode, print_format_name, details)
 
@@ -606,7 +691,7 @@ def _send_receipt_email(si, pe, payment_mode, print_format_name, in_kind_details
 
         attachments = []
         try:
-            pdf = frappe.get_print("Sales Invoice", si.name, print_format=print_format_name, as_pdf=True)
+            pdf = _drop_blank_pages(frappe.get_print("Sales Invoice", si.name, print_format=print_format_name, as_pdf=True))
             attachments = [{"fname": si.name + ".pdf", "fcontent": pdf}]
             pdf_attached = True
         except Exception:

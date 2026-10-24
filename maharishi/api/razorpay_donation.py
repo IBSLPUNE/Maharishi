@@ -219,12 +219,23 @@ def razorpay_webhook():
 # aur Administrator context me chalta hai (Guest permission issues nahi aate).
 # =========================================================================
 def record_payment(si_name, reference_no):
-    original_user = frappe.session.user
-    frappe.set_user("Administrator")
+    # Same Administrator switch as the rest of the app (maharishi.api.donation).
+    # A bare frappe.set_user("Administrator") ... set_user(original) is NOT safe for a
+    # logged-in caller: set_user overwrites session.sid / session.data / form_dict and
+    # Frappe then saves that damaged session. _run_as_admin restores all of it.
+    from maharishi.api.donation import _run_as_admin
+
+    return _run_as_admin(_record_payment, si_name, reference_no)
+
+
+def _attribute_payment(pe_name, user):
+    """Show the staff member as creator of the Payment Entry (see donation._attribute_to_user)."""
     try:
-        return _record_payment(si_name, reference_no)
-    finally:
-        frappe.set_user(original_user)
+        from maharishi.api.donation import _attribute_to_user
+
+        _attribute_to_user("Payment Entry", pe_name, user)
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Donation: could not set Payment Entry creator")
 
 
 def _ensure_mode_of_payment(name="Online Payment"):
@@ -287,6 +298,11 @@ def _record_payment(si_name, reference_no):
     })
     pe.insert(ignore_permissions=True)
     pe.submit()
+    # Who accepted this donation? The staff member who created the invoice. The payment
+    # can be recorded by the browser callback (user's session) OR by the webhook (no user),
+    # so the session cannot tell us; the invoice owner can. Guest donors' invoices are owned
+    # by Administrator, so nothing changes for them.
+    _attribute_payment(pe.name, si.owner)
     frappe.db.commit()  # row lock release
 
     email_sent = _send_receipt_email(si, pe, print_format)
@@ -310,6 +326,13 @@ def _send_receipt_email(si, pe, print_format):
         attachments = []
         try:
             pdf = frappe.get_print("Sales Invoice", si.name, print_format=print_format, as_pdf=True)
+            try:
+                # drop pages with no text/image (overflow strips) - see donation._drop_blank_pages
+                from maharishi.api.donation import _drop_blank_pages
+
+                pdf = _drop_blank_pages(pdf)
+            except Exception:
+                frappe.log_error(frappe.get_traceback(), "Donation receipt: blank-page clean-up unavailable")
             attachments = [{"fname": si.name + ".pdf", "fcontent": pdf}]
         except Exception:
             frappe.log_error(frappe.get_traceback(), "Donation receipt PDF failed: " + si.name)
