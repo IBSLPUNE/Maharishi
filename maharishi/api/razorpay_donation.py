@@ -157,7 +157,7 @@ def verify_razorpay_payment(sales_invoice, razorpay_order_id, razorpay_payment_i
         )
         frappe.throw(_("Payment verification failed"))
 
-    result = record_payment(si.name, razorpay_payment_id)
+    result = record_payment(si.name, razorpay_payment_id, "Browser callback")
     result["status"] = "success"
     return result
 
@@ -209,7 +209,7 @@ def razorpay_webhook():
         frappe.log_error("Amount mismatch for " + si_name, "Razorpay webhook")
         return {"status": "amount mismatch"}
 
-    record_payment(si_name, payment_id)
+    record_payment(si_name, payment_id, "Webhook")
     return {"status": "ok"}
 
 
@@ -218,14 +218,14 @@ def razorpay_webhook():
 # Idempotent (verify aur webhook dono aa jaayein to bhi ek hi Payment Entry)
 # aur Administrator context me chalta hai (Guest permission issues nahi aate).
 # =========================================================================
-def record_payment(si_name, reference_no):
+def record_payment(si_name, reference_no, source="Browser callback"):
     # Same Administrator switch as the rest of the app (maharishi.api.donation).
     # A bare frappe.set_user("Administrator") ... set_user(original) is NOT safe for a
     # logged-in caller: set_user overwrites session.sid / session.data / form_dict and
     # Frappe then saves that damaged session. _run_as_admin restores all of it.
     from maharishi.api.donation import _run_as_admin
 
-    return _run_as_admin(_record_payment, si_name, reference_no)
+    return _run_as_admin(_record_payment, si_name, reference_no, source)
 
 
 def _attribute_payment(pe_name, user):
@@ -247,7 +247,7 @@ def _ensure_mode_of_payment(name="Online Payment"):
     return name
 
 
-def _record_payment(si_name, reference_no):
+def _record_payment(si_name, reference_no, source="Browser callback"):
     # Row lock: webhook + browser callback ek saath aaye to duplicate na bane
     frappe.db.sql("SELECT name FROM `tabSales Invoice` WHERE name=%s FOR UPDATE", si_name)
 
@@ -286,6 +286,7 @@ def _record_payment(si_name, reference_no):
     pe.paid_to = paid_to
     pe.reference_no = reference_no
     pe.reference_date = nowdate()
+    pe.custom_recorded_via = source        # "Webhook" or "Browser callback" (ignored until the field exists)
     pe.mode_of_payment = _ensure_mode_of_payment("Online Payment")
     pe.paid_from_account_currency = si.currency or company_currency
     pe.paid_to_account_currency = company_currency
@@ -306,6 +307,12 @@ def _record_payment(si_name, reference_no):
     frappe.db.commit()  # row lock release
 
     email_sent = _send_receipt_email(si, pe, print_format)
+    try:
+        from maharishi.api.whatsapp_donation import queue_receipt
+
+        queue_receipt(si.name)
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "WhatsApp: queue failed " + si.name)
 
     return {
         "payment_entry": pe.name,

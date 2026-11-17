@@ -23,7 +23,7 @@ import re
 
 import frappe
 from frappe import _
-from frappe.utils import flt, nowdate, now, getdate, escape_html
+from frappe.utils import cint, flt, nowdate, now, getdate, escape_html
 from frappe.rate_limiter import rate_limit
 from frappe.contacts.doctype.address.address import get_address_display
 
@@ -180,7 +180,7 @@ def get_purpose_list(trust):
 def create_donation(donor_name, mobile, email, trust, amount, pan=None,
                      aadhaar=None, purpose=None, purpose_label=None,
                      address_line1=None, address_line2=None, city=None,
-                     state=None, pincode=None, in_kind_details=None):
+                     state=None, pincode=None, in_kind_details=None, wa_opt_in=0):
     # Decide "is this a staff member?" on the REAL caller, before
     # _run_as_admin swaps the session user to Administrator.
     is_staff = _is_staff()
@@ -193,7 +193,7 @@ def create_donation(donor_name, mobile, email, trust, amount, pan=None,
         _create_donation, donor_name, mobile, email, trust, amount,
         pan, aadhaar, purpose, purpose_label,
         address_line1, address_line2, city, state, pincode,
-        in_kind_details, is_staff, actor,
+        in_kind_details, is_staff, actor, cint(wa_opt_in),
     )
 
 
@@ -315,7 +315,7 @@ def _get_or_create_address(customer, donor_name, address_line1, address_line2,
 def _create_donation(donor_name, mobile, email, trust, amount, pan,
                       aadhaar, purpose, purpose_label,
                       address_line1, address_line2, city, state, pincode,
-                      in_kind_details=None, is_staff=False, actor=None):
+                      in_kind_details=None, is_staff=False, actor=None, wa_opt_in=0):
     in_kind_details = (in_kind_details or "").strip()
     if in_kind_details and not is_staff:
         frappe.throw(_("Not permitted"), frappe.PermissionError)
@@ -323,6 +323,7 @@ def _create_donation(donor_name, mobile, email, trust, amount, pan,
         frappe.throw(_("In-kind details are too long (max 300 characters)"))
 
     mobile = (mobile or "").strip()
+    email = (email or "").strip()
     pan = (pan or "").strip().upper()
     aadhaar = (aadhaar or "").strip()
     address_line1 = (address_line1 or "").strip()
@@ -337,6 +338,12 @@ def _create_donation(donor_name, mobile, email, trust, amount, pan,
 
     if not (mobile and len(mobile) == 10 and mobile.isdigit()):
         frappe.throw(_("Invalid mobile number"))
+
+    # Email is OPTIONAL. If the donor gives one it must be valid (otherwise creating the
+    # Contact fails later with an obscure error); without one no receipt email is sent
+    # and the donor downloads the receipt from the page instead.
+    if email and not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
+        frappe.throw(_("Invalid email address"))
 
     if not trust or not frappe.db.exists("Company", trust):
         frappe.throw(_("Trust not found: {0}").format(trust))
@@ -381,7 +388,7 @@ def _create_donation(donor_name, mobile, email, trust, amount, pan,
             "customer_name": donor_name,
             "customer_type": "Individual",
             "mobile_no": mobile,
-            "email_id": email,
+            "email_id": email or None,
             "pan": pan or None,
             "custom_aadhaar": aadhaar or None,
         })
@@ -392,7 +399,8 @@ def _create_donation(donor_name, mobile, email, trust, amount, pan,
         # (donor ne naya daala ho sakta hai), PAN/Aadhaar missing ho to bhar do
         cust_doc = frappe.get_doc("Customer", customer)
         cust_doc.mobile_no = mobile
-        cust_doc.email_id = email
+        if email:                      # blank = "not given this time", keep the one on file
+            cust_doc.email_id = email
         if pan and not cust_doc.get("pan"):
             cust_doc.pan = pan
         if aadhaar and not cust_doc.get("custom_aadhaar"):
@@ -428,6 +436,7 @@ def _create_donation(donor_name, mobile, email, trust, amount, pan,
         }],
         "custom_in_kind_details": in_kind_details or None,
         "custom_donor_mobile": mobile,
+        "custom_wa_opt_in": 1 if wa_opt_in else 0,
         "custom_donor_pan": pan or None,
         "custom_donor_aadhaar": aadhaar or None,
         "custom_donation_purpose": purpose,
@@ -659,7 +668,12 @@ def _make_payment_1(sales_invoice_name, payment_mode, cheque_no, cheque_date,
     }
     if cfg.get("ref_required") and bank_name:
         pe_dict["custom_bank_name"] = bank_name
+    # "Staff counter" for cash/cheque/RTGS/NEFT/in-kind; the no-gateway demo is labelled as such
+    pe_dict["custom_recorded_via"] = "Demo" if payment_mode == "Online" else "Staff counter"
     if payment_mode == "Donation In Kind":
+        # ERPNext overwrites `remarks` with its own text on every save unless "Custom Remarks"
+        # is ticked (Payment Entry.set_remarks) - so tick it, or this note is silently lost.
+        pe_dict["custom_remarks"] = 1
         pe_dict["remarks"] = "Donation in kind: " + details
 
     pe = frappe.get_doc(pe_dict)
@@ -668,6 +682,7 @@ def _make_payment_1(sales_invoice_name, payment_mode, cheque_no, cheque_date,
     _attribute_to_user("Payment Entry", pe.name, actor)
 
     email_sent, pdf_attached = _send_receipt_email(si, pe, payment_mode, print_format_name, details)
+    _queue_whatsapp(si.name)
 
     return {
         "status": "success",
@@ -731,3 +746,13 @@ def _receipt_email_body(si, pe, payment_mode, in_kind_details):
         "<p>Dear {0},</p>{1}<p>Your donation receipt is attached to this email.</p>{2}"
         "<p>With gratitude,<br>{3}</p>"
     ).format(escape_html(si.customer_name), intro, extra, escape_html(si.company))
+
+
+def _queue_whatsapp(si_name):
+    """WhatsApp receipt (only if donor opted in + trust configured). Never breaks the donation."""
+    try:
+        from maharishi.api.whatsapp_donation import queue_receipt
+
+        queue_receipt(si_name)
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "WhatsApp: queue failed " + str(si_name))

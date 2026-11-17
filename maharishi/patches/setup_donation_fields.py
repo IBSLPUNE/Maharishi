@@ -56,6 +56,62 @@ def execute():
                 "options": "Print Format",
                 "insert_after": "custom_razorpay_webhook_secret",
             },
+            {
+                "fieldname": "custom_wa_section",
+                "label": "WhatsApp Receipt (Meta Cloud API)",
+                "fieldtype": "Section Break",
+                "insert_after": "custom_print_format",
+                "collapsible": 1,
+            },
+            {
+                "fieldname": "custom_wa_enabled",
+                "label": "Send Receipt On WhatsApp",
+                "fieldtype": "Check",
+                "insert_after": "custom_wa_section",
+                "default": "0",
+            },
+            {
+                "fieldname": "custom_wa_phone_number_id",
+                "label": "WhatsApp Phone Number ID",
+                "fieldtype": "Data",
+                "insert_after": "custom_wa_enabled",
+                "description": "Meta > WhatsApp > API setup > Phone number ID (not the phone number itself)",
+            },
+            {
+                "fieldname": "custom_wa_access_token",
+                "label": "WhatsApp Access Token (permanent)",
+                "fieldtype": "Password",
+                "insert_after": "custom_wa_phone_number_id",
+                "description": "System User token with whatsapp_business_messaging + whatsapp_business_management",
+            },
+            {
+                "fieldname": "custom_wa_app_secret",
+                "label": "WhatsApp App Secret",
+                "fieldtype": "Password",
+                "insert_after": "custom_wa_access_token",
+                "description": "Meta App > App settings > Basic > App secret (used to verify webhook signature)",
+            },
+            {
+                "fieldname": "custom_wa_verify_token",
+                "label": "WhatsApp Verify Token",
+                "fieldtype": "Password",
+                "insert_after": "custom_wa_app_secret",
+                "description": "Any secret text you invent; type the same text in Meta > Webhooks > Verify token",
+            },
+            {
+                "fieldname": "custom_wa_template_name",
+                "label": "WhatsApp Template Name",
+                "fieldtype": "Data",
+                "insert_after": "custom_wa_verify_token",
+                "default": "donation_receipt",
+            },
+            {
+                "fieldname": "custom_wa_template_lang",
+                "label": "WhatsApp Template Language Code",
+                "fieldtype": "Data",
+                "insert_after": "custom_wa_template_name",
+                "default": "en",
+            },
         ],
 
         "Customer": [
@@ -112,6 +168,35 @@ def execute():
                 "fieldtype": "Small Text",
                 "insert_after": "custom_razorpay_order_id",
             },
+            {
+                "fieldname": "custom_wa_opt_in",
+                "label": "Donor Opted In For WhatsApp",
+                "fieldtype": "Check",
+                "insert_after": "custom_in_kind_details",
+                "read_only": 1,
+            },
+            {
+                "fieldname": "custom_wa_status",
+                "label": "WhatsApp Status",
+                "fieldtype": "Data",
+                "insert_after": "custom_wa_opt_in",
+                "read_only": 1,
+                "in_standard_filter": 1,
+            },
+            {
+                "fieldname": "custom_wa_error",
+                "label": "WhatsApp Error",
+                "fieldtype": "Data",
+                "insert_after": "custom_wa_status",
+                "read_only": 1,
+            },
+            {
+                "fieldname": "custom_wa_message_id",
+                "label": "WhatsApp Message ID",
+                "fieldtype": "Data",
+                "insert_after": "custom_wa_error",
+                "read_only": 1,
+            },
         ],
 
         "Payment Entry": [
@@ -120,6 +205,17 @@ def execute():
                 "label": "Bank Name (Cheque)",
                 "fieldtype": "Data",
                 "insert_after": "reference_date",
+            },
+            {
+                # Who/what created this entry: "Webhook", "Browser callback", "Staff counter".
+                # Blank = created by hand (or before this field existed).
+                "fieldname": "custom_recorded_via",
+                "label": "Recorded Via",
+                "fieldtype": "Data",
+                "insert_after": "custom_bank_name",
+                "read_only": 1,
+                "in_list_view": 1,
+                "in_standard_filter": 1,
             },
         ],
     }
