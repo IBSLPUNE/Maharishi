@@ -8,8 +8,10 @@
 # Notes
 #  * Abandoned online checkouts leave UNPAID invoices behind. They are hidden by
 #    default; tick "Include Unpaid Invoices" to see them in a separate column.
-#  * Aadhaar is shown masked (XXXX XXXX 1234). PAN is shown in full because
-#    80G / Form 10BD reporting needs it.
+#  * PAN and Aadhaar are shown in full (not masked) - the report is limited to
+#    Accounts / System Manager roles.
+#  * Invoice-wise also lists CANCELLED receipts (Status = Cancelled, Received = 0).
+#    The other groupings and the summary cards count submitted invoices only.
 #  * Credit notes (is_return) are excluded.
 
 import frappe
@@ -30,18 +32,20 @@ def execute(filters=None):
     group_by = filters.get("group_by") or GROUP_DONOR
     include_unpaid = bool(int(filters.get("include_unpaid") or 0))
 
-    invoices, notes = _get_invoices(filters, include_unpaid)
+    invoice_wise = group_by == GROUP_INVOICE
+    invoices, notes = _get_invoices(filters, include_unpaid, include_cancelled=invoice_wise)
     addresses = _get_latest_addresses({i.customer for i in invoices})
 
-    if group_by == GROUP_INVOICE:
+    if invoice_wise:
         payments = _get_payment_info([i.name for i in invoices])
-        data = _invoice_rows(invoices, payments, include_unpaid)
+        data = _invoice_rows(invoices, payments, addresses, include_unpaid)
         columns = _invoice_columns(include_unpaid)
     else:
         data = _grouped_rows(invoices, addresses, group_by == GROUP_DONOR_TRUST, include_unpaid)
         columns = _grouped_columns(group_by == GROUP_DONOR_TRUST, include_unpaid)
 
-    return columns, data, "<br>".join(notes) or None, None, _summary(invoices, include_unpaid)
+    live = [i for i in invoices if i.docstatus == 1]     # cancelled receipts never count in the cards
+    return columns, data, "<br>".join(notes) or None, None, _summary(live, include_unpaid)
 
 
 # --------------------------------------------------------------------------- #
@@ -65,7 +69,7 @@ def _chunks(seq, n=CHUNK):
 SETUP_HINT = "run  bench --site <your-site> execute maharishi.patches.setup_donation_fields.execute"
 
 
-def _get_invoices(filters, include_unpaid):
+def _get_invoices(filters, include_unpaid, include_cancelled=False):
     """Returns (invoice rows, notes). Optional custom fields that do not exist yet
     are read as empty instead of crashing the report - and a note says so."""
     has = frappe.db.has_column
@@ -86,7 +90,7 @@ def _get_invoices(filters, include_unpaid):
                        "'custom_in_kind_details' has not been created. Please {0}.").format(SETUP_HINT))
 
     conditions = [
-        "si.docstatus = 1",
+        "si.docstatus IN (1, 2)" if include_cancelled else "si.docstatus = 1",
         "si.is_return = 0",
         # only invoices created by the donation page (it always stores the mobile)
         "IFNULL(si.custom_donor_mobile, '') != ''",
@@ -105,12 +109,16 @@ def _get_invoices(filters, include_unpaid):
             params.append(filters.get(field))
 
     if not include_unpaid:
-        conditions.append("si.outstanding_amount < si.grand_total")
+        conditions.append("(si.docstatus = 2 OR si.outstanding_amount < si.grand_total)" if include_cancelled
+                          else "si.outstanding_amount < si.grand_total")
 
     rows = frappe.db.sql(
         """
         SELECT si.name, si.posting_date, si.company, si.customer, si.customer_name,
-               si.grand_total, si.outstanding_amount,
+               si.grand_total, si.outstanding_amount, si.docstatus, si.owner,
+               u.full_name AS user_full_name,
+               a.address_line1 AS a_line1, a.address_line2 AS a_line2, a.city AS a_city,
+               a.state AS a_state, a.pincode AS a_pincode,
                {purpose} AS purpose,
                {in_kind} AS in_kind,
                si.custom_donor_mobile AS si_mobile,
@@ -120,6 +128,8 @@ def _get_invoices(filters, include_unpaid):
                {c_pan} AS c_pan, {c_aadhaar} AS c_aadhaar
         FROM `tabSales Invoice` si
         LEFT JOIN `tabCustomer` c ON c.name = si.customer
+        LEFT JOIN `tabAddress` a ON a.name = si.customer_address
+        LEFT JOIN `tabUser` u ON u.name = si.owner
         WHERE {where}
         ORDER BY si.posting_date ASC, si.name ASC
         """.format(
@@ -133,6 +143,10 @@ def _get_invoices(filters, include_unpaid):
     )
 
     for r in rows:
+        if r.docstatus == 2:                       # cancelled receipt: listed, but nothing was received
+            r.received = 0.0
+            r.unpaid = 0.0
+            continue
         r.received = max(round(flt(r.grand_total) - flt(r.outstanding_amount), 2), 0.0)
         r.unpaid = max(round(flt(r.outstanding_amount), 2), 0.0)
     return rows, notes
@@ -191,9 +205,14 @@ def _get_payment_info(invoice_names):
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _mask_aadhaar(value):
-    value = (value or "").strip()
-    return ("XXXX XXXX " + value[-4:]) if len(value) == 12 and value.isdigit() else ""
+def _join_address(line1, line2, city, state, pincode):
+    """One printable line: 'line1, line2, city, state - pincode'."""
+    parts = [p.strip() for p in (line1, line2, city, state) if p and p.strip()]
+    text = ", ".join(parts)
+    pin = (pincode or "").strip()
+    if pin:
+        text = (text + " - " + pin) if text else pin
+    return text
 
 
 def _first(*values):
@@ -221,7 +240,7 @@ def _grouped_rows(invoices, addresses, by_trust, include_unpaid):
         # newest invoice wins for descriptive fields
         g.donor_name = _first(inv.customer_name, g.donor_name)
         g.pan = _first(inv.c_pan, inv.si_pan, g.pan)
-        g.aadhaar = _first(_mask_aadhaar(inv.c_aadhaar), _mask_aadhaar(inv.si_aadhaar), g.aadhaar)
+        g.aadhaar = _first(inv.c_aadhaar, inv.si_aadhaar, g.aadhaar)
         g.mobile = _first(inv.c_mobile, inv.si_mobile, g.mobile)
         g.email = _first(inv.c_email, g.email)
 
@@ -280,21 +299,37 @@ def _grouped_columns(by_trust, include_unpaid):
 # --------------------------------------------------------------------------- #
 # invoice-wise
 # --------------------------------------------------------------------------- #
-def _invoice_rows(invoices, payments, include_unpaid):
+def _invoice_rows(invoices, payments, addresses, include_unpaid):
     rows = []
     for inv in invoices:
         pay = payments.get(inv.name) or {}
+        # the address printed on THIS receipt; fall back to the donor's latest address
+        if inv.a_line1 or inv.a_city or inv.a_pincode:
+            address = _join_address(inv.a_line1, inv.a_line2, inv.a_city, inv.a_state, inv.a_pincode)
+        else:
+            a = addresses.get(inv.customer) or {}
+            address = _join_address(a.get("address_line1"), a.get("address_line2"),
+                                    a.get("city"), a.get("state"), a.get("pincode"))
+        if inv.docstatus == 2:
+            status = _("Cancelled")
+        elif inv.received > 0:
+            status = _("Received")
+        else:
+            status = _("Unpaid")
         rows.append(frappe._dict(
-            posting_date=inv.posting_date, invoice=inv.name, company=inv.company,
-            customer=inv.customer, donor_name=inv.customer_name,
+            posting_date=inv.posting_date,
+            donor_name=inv.customer_name,
+            address=address,
             pan=_first(inv.c_pan, inv.si_pan),
-            aadhaar=_first(_mask_aadhaar(inv.c_aadhaar), _mask_aadhaar(inv.si_aadhaar)),
+            aadhaar=_first(inv.c_aadhaar, inv.si_aadhaar),
             mobile=_first(inv.c_mobile, inv.si_mobile),
+            email=inv.c_email or "",
+            invoice=inv.name,
             purpose=inv.purpose or "",
             payment_mode=", ".join(pay.get("modes") or []),
-            reference=", ".join(pay.get("refs") or []),
-            in_kind=inv.in_kind or "",
             received=inv.received,
+            user_name=_first(inv.user_full_name, inv.owner),
+            status=status,
             unpaid=inv.unpaid if inv.received == 0 else 0.0,
         ))
     return rows
@@ -303,18 +338,18 @@ def _invoice_rows(invoices, payments, include_unpaid):
 def _invoice_columns(include_unpaid):
     cols = [
         {"label": _("Date"), "fieldname": "posting_date", "fieldtype": "Date", "width": 95},
-        {"label": _("Receipt / Invoice"), "fieldname": "invoice", "fieldtype": "Link", "options": "Sales Invoice", "width": 140},
-        {"label": _("Trust"), "fieldname": "company", "fieldtype": "Link", "options": "Company", "width": 200},
-        {"label": _("Donor ID"), "fieldname": "customer", "fieldtype": "Link", "options": "Customer", "width": 120},
-        {"label": _("Donor Name"), "fieldname": "donor_name", "fieldtype": "Data", "width": 170},
+        {"label": _("Name"), "fieldname": "donor_name", "fieldtype": "Data", "width": 170},
+        {"label": _("Address"), "fieldname": "address", "fieldtype": "Data", "width": 300},
         {"label": _("PAN"), "fieldname": "pan", "fieldtype": "Data", "width": 110},
-        {"label": _("Aadhaar"), "fieldname": "aadhaar", "fieldtype": "Data", "width": 120},
+        {"label": _("Aadhaar"), "fieldname": "aadhaar", "fieldtype": "Data", "width": 125},
         {"label": _("Mobile"), "fieldname": "mobile", "fieldtype": "Data", "width": 110},
+        {"label": _("Email"), "fieldname": "email", "fieldtype": "Data", "width": 190},
+        {"label": _("Receipt No"), "fieldname": "invoice", "fieldtype": "Link", "options": "Sales Invoice", "width": 140},
         {"label": _("Purpose"), "fieldname": "purpose", "fieldtype": "Link", "options": "Donation Type", "width": 150},
-        {"label": _("Payment Mode"), "fieldname": "payment_mode", "fieldtype": "Data", "width": 120},
-        {"label": _("Reference / UTR / Cheque No."), "fieldname": "reference", "fieldtype": "Data", "width": 170},
-        {"label": _("In-Kind Details"), "fieldname": "in_kind", "fieldtype": "Data", "width": 170},
-        {"label": _("Received"), "fieldname": "received", "fieldtype": "Currency", "width": 110},
+        {"label": _("Mode of Payment"), "fieldname": "payment_mode", "fieldtype": "Data", "width": 130},
+        {"label": _("Received Amount"), "fieldname": "received", "fieldtype": "Currency", "width": 120},
+        {"label": _("User"), "fieldname": "user_name", "fieldtype": "Data", "width": 140},
+        {"label": _("Status"), "fieldname": "status", "fieldtype": "Data", "width": 90},
     ]
     if include_unpaid:
         cols.append({"label": _("Unpaid (not received)"), "fieldname": "unpaid", "fieldtype": "Currency", "width": 130})

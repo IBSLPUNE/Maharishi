@@ -180,7 +180,7 @@ def get_purpose_list(trust):
 def create_donation(donor_name, mobile, email, trust, amount, pan=None,
                      aadhaar=None, purpose=None, purpose_label=None,
                      address_line1=None, address_line2=None, city=None,
-                     state=None, pincode=None, in_kind_details=None, wa_opt_in=0):
+                     state=None, pincode=None, in_kind_details=None, wa_opt_in=0, remark=None):
     # Decide "is this a staff member?" on the REAL caller, before
     # _run_as_admin swaps the session user to Administrator.
     is_staff = _is_staff()
@@ -193,7 +193,7 @@ def create_donation(donor_name, mobile, email, trust, amount, pan=None,
         _create_donation, donor_name, mobile, email, trust, amount,
         pan, aadhaar, purpose, purpose_label,
         address_line1, address_line2, city, state, pincode,
-        in_kind_details, is_staff, actor, cint(wa_opt_in),
+        in_kind_details, is_staff, actor, cint(wa_opt_in), remark,
     )
 
 
@@ -315,12 +315,16 @@ def _get_or_create_address(customer, donor_name, address_line1, address_line2,
 def _create_donation(donor_name, mobile, email, trust, amount, pan,
                       aadhaar, purpose, purpose_label,
                       address_line1, address_line2, city, state, pincode,
-                      in_kind_details=None, is_staff=False, actor=None, wa_opt_in=0):
+                      in_kind_details=None, is_staff=False, actor=None, wa_opt_in=0, remark=None):
     in_kind_details = (in_kind_details or "").strip()
+    # Optional free-text remark: open to every donor, any purpose, any payment mode.
+    remark = re.sub(r"\s+", " ", (remark or "")).strip()
     if in_kind_details and not is_staff:
         frappe.throw(_("Not permitted"), frappe.PermissionError)
     if len(in_kind_details) > 300:
         frappe.throw(_("In-kind details are too long (max 300 characters)"))
+    if len(remark) > 300:
+        frappe.throw(_("Remark is too long (max 300 characters)"))
 
     mobile = (mobile or "").strip()
     email = (email or "").strip()
@@ -419,6 +423,9 @@ def _create_donation(donor_name, mobile, email, trust, amount, pan,
     description = purpose_label or "General Donation"
     if in_kind_details:
         description += " - In kind: " + in_kind_details
+    if remark:
+        # escaped: the description is an HTML field and guests can submit this text
+        description += " - Remark: " + escape_html(remark)
 
     si = frappe.get_doc({
         "doctype": "Sales Invoice",

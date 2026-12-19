@@ -24,8 +24,8 @@ frappe.query_reports["Donor Wise Donation Report"] = {
 			fieldname: "group_by",
 			label: __("Group By"),
 			fieldtype: "Select",
-			options: "Donor\nDonor + Trust\nInvoice-wise",
-			default: "Donor",
+			options: "Invoice-wise\nDonor\nDonor + Trust",
+			default: "Invoice-wise",
 			reqd: 1,
 		},
 		{
@@ -48,4 +48,3 @@ frappe.query_reports["Donor Wise Donation Report"] = {
 		},
 	],
 };
-
