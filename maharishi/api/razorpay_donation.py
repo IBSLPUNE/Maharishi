@@ -251,11 +251,26 @@ def _record_payment(si_name, reference_no, source="Browser callback"):
     # Row lock: webhook + browser callback ek saath aaye to duplicate na bane
     frappe.db.sql("SELECT name FROM `tabSales Invoice` WHERE name=%s FOR UPDATE", si_name)
 
+    # IMPORTANT: MariaDB default isolation is REPEATABLE READ. Any plain SELECT done earlier in
+    # this request (the webhook / verify code reads the invoice before getting here) fixed the
+    # snapshot, so after waiting for the lock a plain SELECT still shows the OLD outstanding
+    # amount and both requests create a Payment Entry. Locking reads (FOR UPDATE) always see the
+    # latest committed data, so the "already paid?" checks below are locking reads.
+    locked_outstanding = flt(frappe.db.sql(
+        "SELECT outstanding_amount FROM `tabSales Invoice` WHERE name=%s FOR UPDATE", si_name
+    )[0][0])
+    already = frappe.db.sql(
+        """SELECT pe.name FROM `tabPayment Entry` pe
+           JOIN `tabPayment Entry Reference` per ON per.parent = pe.name
+           WHERE per.reference_name = %s AND pe.docstatus = 1 LIMIT 1 FOR UPDATE""",
+        si_name,
+    )
+
     si = frappe.get_doc("Sales Invoice", si_name)
     print_format = frappe.db.get_value("Company", si.company, "custom_print_format") or "Standard"
 
-    if flt(si.outstanding_amount) <= 0:
-        existing = frappe.db.get_value(
+    if locked_outstanding <= 0 or already:
+        existing = already[0][0] if already else frappe.db.get_value(
             "Payment Entry Reference", {"reference_name": si.name, "docstatus": 1}, "parent"
         )
         return {
@@ -272,7 +287,7 @@ def _record_payment(si_name, reference_no, source="Browser callback"):
         or frappe.db.get_value("Company", si.company, "default_cash_account")
     )
     if not paid_to:
-        frappe.throw(_("Company '{0}' me Default Bank/Cash Account set nahi hai").format(si.company))
+        frappe.throw(_("Company '{0}' me Default Bank/Cash Account is not set").format(si.company))
 
     company_currency = frappe.db.get_value("Company", si.company, "default_currency")
 
